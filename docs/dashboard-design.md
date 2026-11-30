@@ -164,7 +164,9 @@ environment refresh do not imply an image update or automatic security coverage.
 Repository-owned image changes use the shared **Propose image update** editor in saved
 project/service settings and security review. For repository-backed Compose projects, open it
 from the Project Info options menu; do not place a standalone button between settings cards.
-Reuse the repository file browser. Show the branch,
+Start from the saved project source and reuse the repository file browser when choosing
+another file. Keep the next action in the dialog footer and focus the diff when it opens.
+Show the branch,
 exact source commit and a diff before **Create draft PR**; edits invalidate that review. The editor
 changes one literal Dockerfile `FROM` or Compose `image` reference, preserving the source formatting.
 Variables, inherited images and custom Dockerfile syntax link to the source for manual editing.
@@ -457,7 +459,14 @@ only selects the source; connection, destination, review and import confirmation
 remain in the existing flow.
 
 Settings uses one navigation card without a separate account/Settings identity card.
-Connections is the provider workspace; legacy Credentials and DNS URLs still open it.
+Settings → Git and New Project → Repositories share the Git provider switch. The repository
+picker opens settings for its selected provider. Connections groups registry, DNS and migration
+providers. Legacy Credentials and DNS URLs still open Connections, and GitLab bookmarks open Git.
+In Git settings, place the provider switch above the account list and Add connection in the
+list header when multiple saved credentials are supported. Keep the verification result beside
+the account name and show errors inline. Keep the title and description of clone credentials
+and self-hosted GitHub Apps visible when their editors are collapsed or expanded.
+Only offer methods available on this instance.
 Show provider logos, a short description and Add in compact rows, with the shared
 credential editor expanding inline. Omit repeated "none added" messages and outlined
 cards around each provider. Saved accounts retain their status and management actions.
@@ -737,7 +746,12 @@ check retryable before starting the move.
   Center popular shortcuts in a wider group with equal-height cards, including Explore all apps.
   Use three columns in wide page containers, two at medium widths and one on mobile.
   Keep Home's project list and the sidebar counts separate too.
-- Cloud's New Project choices are Apps, GitHub, Git URL and Import existing project.
+- Cloud's New Project choices are Apps, Repositories, Git URL and Import existing project.
+  The Connection sidebar shows registered providers as labeled logo buttons beside one another,
+  with a settings shortcut for the selected provider. Lead the connection row with the account
+  avatar and handle, place the sign-in method underneath, and show a checked Connected label
+  when the connection is confirmed.
+  On narrow screens, show the connection above the repository list and counts below it.
   Folder import and the Browse Templates shortcut are available only on self-hosted instances.
   If a self-hosted repository scan requires an explicit GitHub server identity, reuse the
   shared server picker and retry the same source with that server. Do not auto-select or
@@ -1156,10 +1170,17 @@ UIs and APIs start with domain routing; raw database ports start internal unless
 explicitly says otherwise. Honor `defaultMode` and `allowedModes`, and preserve saved choices.
 Cloud availability selects free versus custom domains; it does not decide whether a UI is routed.
 
-Public deploy links with `destination=server` open the shared server selector in a dialog
-after sign-in. Reuse the form's inventory and selection state, wait for an explicit choice
-even with one server, and offer the existing Add Server flow when none are connected.
+Public deploy links open the configuration form first. Its destination settings are editable
+before Deploy. On a first source deployment, Deploy opens the shared server picker when
+multiple destinations are available, a hosted user is deploying to a connected SSH server,
+or an own-server link still needs an explicit choice. Prefer a connected server over an
+unpaid Cloud space when selecting a default.
+The dialog shows the project and branch and requires a ready selection to deploy. Catalog
+forms keep the same picker inline. Offer Add Server when no servers are connected.
 Keep loading and failed reads distinct from an empty list. Saved project destinations stay fixed.
+Hosted SSH setup shows the management check and retry in a compact status card above the form.
+Keep entered credentials while checking the same workspace and clear them on a workspace or
+account switch. A confirmed plan or server-slot requirement shows the existing purchase flow.
 
 ## Checking a change
 
