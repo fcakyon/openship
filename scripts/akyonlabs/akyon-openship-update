@@ -7,6 +7,64 @@ compose=/root/.openship/compose
 mkdir -p "$state"
 exec 9>"$state/update.lock"
 flock -n 9 || { echo 'Another update is running.' >&2; exit 1; }
+wait_for_dashboard() {
+  for attempt in {1..30}; do
+    if [[ "$(curl --max-time 15 -fsS https://app.akyonlabs.com/login)" == *'<title>Akyon Labs</title>'* ]]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+if [[ "${1:-}" == --api-patch ]]; then
+  version=${2:?Missing base OpenShip version}
+  revision=${3:?Missing fork commit}
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$revision" =~ ^[0-9a-f]{40}$ ]]
+  grep -Fxq "OPENSHIP_VERSION=$version" "$compose/.env" || { echo "The Compose stack is not on $version." >&2; exit 1; }
+  cd "$compose"
+  work=$(mktemp -d "$state/api-build.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  base=$(docker image inspect "ghcr.io/oblien/openship-api:$version" --format '{{index .RepoDigests 0}}')
+  [[ "$base" =~ ^ghcr\.io/oblien/openship-api@sha256:[0-9a-f]{64}$ ]]
+  image="akyonlabs/openship-api:$version-${revision:0:12}"
+  git init --bare -q "$work/source.git"
+  git --git-dir="$work/source.git" fetch -q --depth=1 https://github.com/fcakyon/openship.git "$revision"
+  [[ "$(git --git-dir="$work/source.git" rev-parse FETCH_HEAD)" == "$revision" ]]
+  source_version=$(git --git-dir="$work/source.git" show "$revision:package.json" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).version')
+  [[ "$source_version" == "$version" ]] || { echo "Fork source targets OpenShip $source_version, expected $version." >&2; exit 1; }
+  mkdir -p "$work/image/backup/common" "$work/image/backup/destinations"
+  for file in common/incremental.ts destinations/sftp.ts types.ts; do
+    git --git-dir="$work/source.git" show "$revision:packages/adapters/src/backup/$file" > "$work/image/backup/$file"
+  done
+  docker build -t "$image" --label "org.opencontainers.image.revision=$revision" -f - "$work/image" <<DOCKERFILE
+FROM $base
+COPY backup/ /app/packages/adapters/src/backup/
+DOCKERFILE
+  docker run --rm --network none --entrypoint node "$image" --import tsx --input-type=module -e '
+    import { resolveDestination, uploadIncrementalArtifact } from "@repo/adapters";
+    const destination = resolveDestination({ kind: "sftp", name: "API patch probe", sshHost: "localhost", sshUser: "probe", sftpPasswordEnc: "probe" });
+    if (typeof destination.withUploadSession !== "function" || typeof uploadIncrementalArtifact !== "function") process.exit(1);
+  '
+  mkdir -p "$state/backups"
+  backup=$(mktemp -d "$state/backups/api-$version.XXXXXX")
+  previous=$(docker inspect openship-api-1 --format '{{.Config.Image}}')
+  if [[ -f "$state/api.yml" ]]; then cp "$state/api.yml" "$backup/api.yml"; fi
+  printf 'services:\n  api:\n    image: %s\n    pull_policy: never\n' "$previous" > "$backup/rollback.yml"
+  printf '# OpenShip base release %s\nservices:\n  api:\n    image: %s\n    pull_policy: never\n' "$version" "$image" > "$work/api.yml"
+  mv -f "$work/api.yml" "$state/api.yml"
+  if docker compose -f docker-compose.yml -f "$state/api.yml" up -d --wait --wait-timeout 90 --no-deps api &&
+    wait_for_dashboard &&
+    curl --max-time 15 -fsS -o /dev/null https://app.akyonlabs.com/.well-known/oauth-protected-resource/api/mcp; then
+    printf 'Akyon Labs API %s is live. Rollback: %s\n' "$image" "$backup/rollback.yml"
+    exit 0
+  fi
+  printf 'API patch rollout failed. Restoring %s\n' "$previous" >&2
+  if [[ -f "$backup/api.yml" ]]; then
+    mv -f "$backup/api.yml" "$state/api.yml"
+  else
+    rm -f "$state/api.yml"
+  fi
+  docker compose -f docker-compose.yml -f "$backup/rollback.yml" up -d --wait --wait-timeout 90 --no-deps api
+  exit 1
+fi
 version=$(openship --json update --check | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).latest')
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 work=$(mktemp -d "$state/build.XXXXXX")
@@ -52,12 +110,16 @@ EOF
 cd "$compose"
 docker compose -f docker-compose.yml -f "$state/dashboard.yml" up -d --wait --no-deps dashboard
 docker compose -f docker-compose.yml -f "$state/dashboard.yml" up -d --no-deps edge
-for attempt in {1..30}; do
-  if [[ "$(curl --max-time 15 -fsS https://app.akyonlabs.com/login)" == *'<title>Akyon Labs</title>'* ]]; then
-    printf 'Akyon Labs %s is live. Backup: %s\n' "$version" "$backup"
-    exit 0
+if [[ -f "$state/api.yml" ]]; then
+  if grep -Fxq "# OpenShip base release $version" "$state/api.yml"; then
+    docker compose -f docker-compose.yml -f "$state/api.yml" up -d --wait --no-deps api
+  else
+    printf 'The pinned API overlay targets a different release. OpenShip %s uses the official image.\n' "$version"
   fi
-  sleep 2
-done
+fi
+if wait_for_dashboard; then
+  printf 'Akyon Labs %s is live. Backup: %s\n' "$version" "$backup"
+  exit 0
+fi
 echo "API or dashboard health check failed. Backup: $backup" >&2
 exit 1
