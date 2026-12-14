@@ -9,9 +9,10 @@ diff --git a/apps/dashboard/src/app/layout.tsx b/apps/dashboard/src/app/layout.t
 index b0d8914..5f087de 100644
 --- a/apps/dashboard/src/app/layout.tsx
 +++ b/apps/dashboard/src/app/layout.tsx
-@@ -67,16 +67,8 @@ export const dynamic = "force-dynamic";
+@@ -67,16 +67,9 @@ export const dynamic = "force-dynamic";
  const BASE_METADATA: Metadata = {
    description: "Manage your deployments, domains, and infrastructure.",
++  robots: { index: false, follow: false },
    icons: {
 -    icon: [
 -      { url: "/favicon.ico" },
