@@ -97,6 +97,7 @@ const ROOT_RESOURCES = new Set<string>([
   "deployment",
   "server",
   "mail_server",
+  "mail_sender",
   "backup_destination",
   "billing",
   "audit",
@@ -284,6 +285,8 @@ export interface PermissionSpec {
   /** Explicit target for operations such as a domain preview on a server.
    * Defaults to the tag's root; never inferred from unrelated request fields. */
   cloudResource?: CloudResourceType;
+  /** Require a local organization admin when forwarding as the linked Cloud owner. */
+  cloudProxyRequiresOrganizationAdmin?: true;
   /**
    * Source-access tier for a GitHub route that touches repository CONTENT.
    *
@@ -312,6 +315,8 @@ export interface PermissionSpec {
    * when your route uses a non-standard param name.
    */
   ids?: Partial<Record<string, string>>;
+  /** Read the leaf resource ID from this query field when the route has no path ID. */
+  queryResourceId?: string;
   /**
    * Opt out of the route-scanner's "mutation method must use write/admin"
    * check. Set true ONLY when the handler is genuinely side-effect-free
@@ -351,6 +356,8 @@ export interface PermissionSpec {
    *  scope allow creation here without allowing other collection-write project
    *  routes (ensure/scan/import) that can reference existing projects. */
   projectCreate?: boolean;
+  /** This project list filters each row by project read permission before it returns rows or counts. */
+  filteredProjectList?: true;
   /**
    * The route's BODY names the project it acts on (a required `projectId`), and
    * its handler already asserts `{project, body.projectId, <action>}` itself.
@@ -652,7 +659,7 @@ export function requirePermission(spec: PermissionSpec): MiddlewareHandler {
           resourceType: parsed.leaf,
           resourceId: "*",
           action: "read",
-          scope: "list",
+          scope: spec.filteredProjectList ? "filtered-project-list" : "list",
         });
       }
     } else if (ORG_SINGLETON_RESOURCES.has(parsed.leaf as string)) {
@@ -686,7 +693,7 @@ export function requirePermission(spec: PermissionSpec): MiddlewareHandler {
       // org-singleton scope when the URL has no param.
       const leafParamName =
         idsMap[parsed.leaf] ?? DEFAULT_ID_PARAMS[parsed.leaf] ?? "id";
-      leafId = c.req.param(leafParamName);
+      leafId = c.req.param(leafParamName) ?? (spec.queryResourceId ? c.req.query(spec.queryResourceId) : undefined);
       if (!leafId) {
         if (CONDITIONAL_SINGLETON_RESOURCES.has(parsed.leaf as string)) {
           await permission.assert(getRequestContext(c), {
