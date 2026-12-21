@@ -1222,7 +1222,6 @@ async function sweepServerGroup(ctx: GroupContext): Promise<void> {
       !ctx.currentOnly &&
       !ctx.filtered &&
       handle.runtime &&
-      deadline > Date.now() &&
       handle.appFailureTargets?.length
     ) {
       await scanServerGroupApplicationFailures({
@@ -1434,6 +1433,7 @@ async function readServerGroup(
               organizationId: candidate.dep.organizationId,
               projectId: candidate.project.id,
               projectSlug: candidate.project.slug,
+              projectName: candidate.project.name,
               deploymentId: candidate.dep.id,
               environmentType: candidate.project.environmentType,
               deploymentEnvironment: candidate.dep.environment,

@@ -37,9 +37,14 @@ vi.mock("@repo/db", () => ({
       listEnabledForDispatch: async (_org: string, category: string | string[]) => {
         if (h.lookupFailure) throw new Error("database unavailable");
         if (typeof category === "string") return h.enabledSubs;
-        return category.flatMap(key => (h.scoped.get(key) ?? []).map(sub => ({ ...sub, category: key })));
+        return category.flatMap(key => (h.scoped.get(key) ?? []).map(sub => ({ ...sub, category: key })))
+          .filter(sub => {
+            const channel = h.channelsById[sub.channelId];
+            return channel?.enabled && channel.verified && channel.userId === sub.userId;
+          });
       },
-      listUserIdsWithSubscription: async () => h.touchedUserIds,
+      listUserIdsWithSubscription: async (_org: string, keys: string | string[]) =>
+        typeof keys === "string" ? h.touchedUserIds : keys.flatMap(key => (h.scoped.get(key) ?? []).map(sub => sub.userId)),
     },
     notificationChannel: {
       ensureAccountChannels: async (userId: string) => { h.seededUsers.push(userId); },
@@ -101,6 +106,29 @@ describe("notification dispatcher", () => {
     expect(await applicationFailureCheck(["p"])("org", "p")).toBe(false);
     h.defaults.push({ category: "application.failure", defaultEnabled: true, defaultChannelKinds: ["email"] });
     expect(await applicationFailureCheck(["p"])("org", "p")).toBe(true);
+  });
+  it("leaves an alert eligible until a channel can receive it", async () => {
+    h.scoped.set("application.failure:p1", [{ id: "s", userId: "owner", channelId: "hook" }]);
+    h.channelsById.hook = ch("hook", "owner", "webhook", { verified: false });
+    expect(await applicationFailureCheck(["p1"])("org", "p1")).toBe(false);
+    const event = { organizationId: "org", projectId: "p1", deploymentId: "d",
+      level: "error" as const, journey: "answer", code: "stream_failed", count: 1, latestEventAtMs: Date.now() };
+    expect(await notifyApplicationFailure(event)).toBe(false);
+    h.channelsById.hook.verified = true;
+    expect(await notifyApplicationFailure(event)).toBe(true);
+    expect(h.durable).toHaveLength(1);
+  });
+  it("respects a project choice when the workspace defaults to email", async () => {
+    h.defaults.push({ category: "application.failure", defaultEnabled: true, defaultChannelKinds: ["email"] });
+    h.members.push({ userId: "owner" });
+    h.verifiedByKinds.push(ch("mail", "owner", "email"));
+    h.channelsById.hook = ch("hook", "owner", "webhook");
+    h.scoped.set("application.failure:p1", [{ id: "s", userId: "owner", channelId: "hook" }]);
+    const failure = { organizationId: "org", deploymentId: "d", level: "error" as const,
+      journey: "ask", code: "stream_failed", count: 1, latestEventAtMs: Date.now() };
+    await notifyApplicationFailure({ ...failure, projectId: "p1" });
+    await notifyApplicationFailure({ ...failure, projectId: "p2" });
+    expect(h.durable.map(row => row.channelId)).toEqual(["hook", "mail"]);
   });
   it("delivers application failures only to subscribed projects and rechecks access", async () => {
     const failure = { organizationId: "org", projectId: "p1", deploymentId: "d1",

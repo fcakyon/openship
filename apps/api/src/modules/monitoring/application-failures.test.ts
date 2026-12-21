@@ -26,7 +26,9 @@ function failureLine(
   });
 }
 
-function target(overrides: Partial<ApplicationFailureProjectTarget> = {}): ApplicationFailureProjectTarget {
+function target(
+  overrides: Partial<ApplicationFailureProjectTarget> = {},
+): ApplicationFailureProjectTarget {
   return {
     organizationId: "org1",
     projectId: "proj1",
@@ -52,7 +54,9 @@ describe("parseApplicationFailureLine", () => {
         "DELETE /v1/users/{id}",
         "PATCH /items/[itemId]",
       ]) {
-        expect(parseApplicationFailureLine(failureLine({ level, journey, code: "upstream_failed" }))).toEqual({
+        expect(
+          parseApplicationFailureLine(failureLine({ level, journey, code: "upstream_failed" })),
+        ).toEqual({
           level,
           journey,
           code: "upstream_failed",
@@ -144,7 +148,11 @@ describe("collectApplicationFailures", () => {
 
   it("groups 1 error or 3 identical warns in 5 minutes and keeps levels separate", () => {
     const warn = failureLine({ level: "warn", journey: "POST /api/chat", code: "slow_upstream" });
-    const otherJourney = failureLine({ level: "warn", journey: "POST /api/other", code: "slow_upstream" });
+    const otherJourney = failureLine({
+      level: "warn",
+      journey: "POST /api/other",
+      code: "slow_upstream",
+    });
     const otherCode = failureLine({ level: "warn", journey: "POST /api/chat", code: "timeout" });
     const error = failureLine({ level: "error", journey: "POST /api/chat", code: "slow_upstream" });
 
@@ -164,8 +172,20 @@ describe("collectApplicationFailures", () => {
       { timestamp: isoAt(-1_000), message: error },
     ];
     expect(collectApplicationFailures(mixed, BASE_MS)).toEqual([
-      { level: "error", journey: "POST /api/chat", code: "slow_upstream", count: 1, latestEventAtMs: BASE_MS - 1_000 },
-      { level: "warn", journey: "POST /api/chat", code: "slow_upstream", count: 3, latestEventAtMs: BASE_MS - 5_000 },
+      {
+        level: "error",
+        journey: "POST /api/chat",
+        code: "slow_upstream",
+        count: 1,
+        latestEventAtMs: BASE_MS - 1_000,
+      },
+      {
+        level: "warn",
+        journey: "POST /api/chat",
+        code: "slow_upstream",
+        count: 3,
+        latestEventAtMs: BASE_MS - 5_000,
+      },
     ]);
   });
 
@@ -177,24 +197,49 @@ describe("collectApplicationFailures", () => {
       { timestamp: isoAt(-7_000), message: failureLine({ level: "error", code: "e_one" }) },
       { timestamp: isoAt(-6_000), message: failureLine({ level: "error", code: "e_two" }) },
     ];
-    expect(collectApplicationFailures(entries, BASE_MS, 2).map((g) => g.code)).toEqual(["e_two", "e_one"]);
+    expect(collectApplicationFailures(entries, BASE_MS, 2).map((g) => g.code)).toEqual([
+      "e_two",
+      "e_one",
+    ]);
   });
 });
 
 describe("isProductionApplicationTarget", () => {
   it("allows production targets only and defaults omitted fields to production", () => {
-    expect(isProductionApplicationTarget({ environmentType: "production", deploymentEnvironment: "production" })).toBe(true);
+    expect(
+      isProductionApplicationTarget({
+        environmentType: "production",
+        deploymentEnvironment: "production",
+      }),
+    ).toBe(true);
     expect(isProductionApplicationTarget({})).toBe(true);
-    expect(isProductionApplicationTarget({ environmentType: "preview", deploymentEnvironment: "production" })).toBe(false);
-    expect(isProductionApplicationTarget({ environmentType: "development", deploymentEnvironment: "production" })).toBe(false);
-    expect(isProductionApplicationTarget({ environmentType: "production", deploymentEnvironment: "preview" })).toBe(false);
+    expect(
+      isProductionApplicationTarget({
+        environmentType: "preview",
+        deploymentEnvironment: "production",
+      }),
+    ).toBe(false);
+    expect(
+      isProductionApplicationTarget({
+        environmentType: "development",
+        deploymentEnvironment: "production",
+      }),
+    ).toBe(false);
+    expect(
+      isProductionApplicationTarget({
+        environmentType: "production",
+        deploymentEnvironment: "preview",
+      }),
+    ).toBe(false);
   });
 });
 
 describe("scanServerGroupApplicationFailures", () => {
   it("skips non-production and non-opted-in projects without reading logs", async () => {
     const isEnabled = vi.fn(async (_org: string, projectId: string) => projectId === "prod-on");
-    const getRuntimeLogs = vi.fn(async () => [{ timestamp: isoAt(-1_000), level: "error" as const, message: failureLine() }]);
+    const getRuntimeLogs = vi.fn(async () => [
+      { timestamp: isoAt(-1_000), level: "error" as const, message: failureLine() },
+    ]);
     const notify = vi.fn(async () => {});
 
     await scanServerGroupApplicationFailures({
@@ -202,7 +247,11 @@ describe("scanServerGroupApplicationFailures", () => {
       targets: [
         target({ projectId: "preview-proj", environmentType: "preview", containerIds: ["c-prev"] }),
         target({ projectId: "dev-proj", environmentType: "development", containerIds: ["c-dev"] }),
-        target({ projectId: "preview-dep", deploymentEnvironment: "preview", containerIds: ["c-pdep"] }),
+        target({
+          projectId: "preview-dep",
+          deploymentEnvironment: "preview",
+          containerIds: ["c-pdep"],
+        }),
         target({ projectId: "prod-off", containerIds: ["c-off"] }),
         target({ projectId: "prod-on", containerIds: ["c-on"] }),
       ],
@@ -227,18 +276,62 @@ describe("scanServerGroupApplicationFailures", () => {
     });
   });
 
+  it("does no work after the server deadline", async () => {
+    const isEnabled = vi.fn(async () => true);
+    const getRuntimeLogs = vi.fn(async () => []);
+    await scanServerGroupApplicationFailures({
+      runtime: { getRuntimeLogs },
+      targets: [target()],
+      remainingMs: 0,
+      isEnabled,
+    });
+    expect(isEnabled).not.toHaveBeenCalled();
+    expect(getRuntimeLogs).not.toHaveBeenCalled();
+  });
+
+  it("shares the log read limit across single-container projects", async () => {
+    let active = 0;
+    let peak = 0;
+    const getRuntimeLogs = vi.fn(async () => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return [];
+    });
+    await scanServerGroupApplicationFailures({
+      runtime: { getRuntimeLogs },
+      targets: Array.from({ length: 6 }, (_, i) =>
+        target({ projectId: "p" + i, containerIds: ["c" + i] }),
+      ),
+      isEnabled: async () => true,
+    });
+    expect(peak).toBe(4);
+    expect(getRuntimeLogs).toHaveBeenCalledTimes(6);
+  });
+
   it("aggregates warns across containers and enforces container budget and logTail", async () => {
     const warn = failureLine({ level: "warn", journey: "GET /api/stream", code: "empty_chunk" });
     const getRuntimeLogs = vi.fn(async (containerId: string) => {
       if (containerId === "c1") {
         return [
-          { timestamp: isoAt(-10_000), level: "error" as const, message: failureLine({ code: "dropped_head" }) },
+          {
+            timestamp: isoAt(-10_000),
+            level: "error" as const,
+            message: failureLine({ code: "dropped_head" }),
+          },
           { timestamp: isoAt(-5_000), level: "warn" as const, message: warn },
           { timestamp: isoAt(-4_000), level: "warn" as const, message: warn },
         ];
       }
-      if (containerId === "c2") return [{ timestamp: isoAt(-3_000), level: "warn" as const, message: warn }];
-      return [{ timestamp: isoAt(-1_000), level: "error" as const, message: failureLine({ code: "over_budget" }) }];
+      if (containerId === "c2")
+        return [{ timestamp: isoAt(-3_000), level: "warn" as const, message: warn }];
+      return [
+        {
+          timestamp: isoAt(-1_000),
+          level: "error" as const,
+          message: failureLine({ code: "over_budget" }),
+        },
+      ];
     });
     const notify = vi.fn(async () => {});
 
@@ -277,31 +370,62 @@ describe("scanServerGroupApplicationFailures", () => {
     const runtime = { getRuntimeLogs: vi.fn(async () => oldLog) };
 
     await scanServerGroupApplicationFailures({
-      runtime, targets: [target()], nowMs: BASE_MS, state, isEnabled: async () => true, notify,
+      runtime,
+      targets: [target()],
+      nowMs: BASE_MS,
+      state,
+      isEnabled: async () => true,
+      notify,
     });
     await scanServerGroupApplicationFailures({
-      runtime, targets: [target()], nowMs: BASE_MS + 60_000, state, isEnabled: async () => true, notify,
+      runtime,
+      targets: [target()],
+      nowMs: BASE_MS + 60_000,
+      state,
+      isEnabled: async () => true,
+      notify,
     });
     expect(notify).toHaveBeenCalledTimes(1);
 
     // Genuinely newer event inside quiet period extends the anchor without paging.
-    const newerRuntime = { getRuntimeLogs: vi.fn(async () => [{ timestamp: isoAt(5 * 60_000), level: "error" as const, message: failureLine() }]) };
+    const newerRuntime = {
+      getRuntimeLogs: vi.fn(async () => [
+        { timestamp: isoAt(5 * 60_000), level: "error" as const, message: failureLine() },
+      ]),
+    };
     await scanServerGroupApplicationFailures({
-      runtime: newerRuntime, targets: [target()], nowMs: BASE_MS + 5 * 60_000, state, isEnabled: async () => true, notify,
+      runtime: newerRuntime,
+      targets: [target()],
+      nowMs: BASE_MS + 5 * 60_000,
+      state,
+      isEnabled: async () => true,
+      notify,
     });
     await scanServerGroupApplicationFailures({
-      runtime: newerRuntime, targets: [target()], nowMs: BASE_MS + 16 * 60_000, state, isEnabled: async () => true, notify,
+      runtime: newerRuntime,
+      targets: [target()],
+      nowMs: BASE_MS + 16 * 60_000,
+      state,
+      isEnabled: async () => true,
+      notify,
     });
     expect(notify).toHaveBeenCalledTimes(1);
 
     // New deploymentId pages independently.
     await scanServerGroupApplicationFailures({
-      runtime: newerRuntime, targets: [target({ deploymentId: "dep2" })], nowMs: BASE_MS + 5 * 60_000, state, isEnabled: async () => true, notify,
+      runtime: newerRuntime,
+      targets: [target({ deploymentId: "dep2" })],
+      nowMs: BASE_MS + 5 * 60_000,
+      state,
+      isEnabled: async () => true,
+      notify,
     });
     expect(notify).toHaveBeenCalledTimes(2);
 
     // After quiet period from the extended anchor elapses, a fresh error pages again.
-    const afterQuiet = [{ timestamp: isoAt(QUIET_MS + 5 * 60_000), level: "error" as const, message: failureLine() }];
+    const afterQuiet = [
+      { timestamp: isoAt(QUIET_MS + 5 * 60_000), level: "error" as const, message: failureLine() },
+    ];
     await scanServerGroupApplicationFailures({
       runtime: { getRuntimeLogs: async () => afterQuiet },
       targets: [target()],
@@ -325,7 +449,13 @@ describe("scanServerGroupApplicationFailures", () => {
     });
     const getRuntimeLogs = vi.fn(async (containerId: string) => {
       if (containerId === "c-bad") throw new Error("docker error");
-      return [{ timestamp: isoAt(-1_000), level: "error" as const, message: failureLine({ code: containerId.replace("-", "_") }) }];
+      return [
+        {
+          timestamp: isoAt(-1_000),
+          level: "error" as const,
+          message: failureLine({ code: containerId.replace("-", "_") }),
+        },
+      ];
     });
 
     await scanServerGroupApplicationFailures({

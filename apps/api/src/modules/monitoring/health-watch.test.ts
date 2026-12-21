@@ -2994,6 +2994,7 @@ describe("application failure log monitoring", () => {
     expect(h.notifyApplicationFailure).toHaveBeenCalledTimes(1);
     expect(h.notifyApplicationFailure).toHaveBeenCalledWith({
       organizationId: "org1",
+      projectName: h.projects.find((p) => p.id === app.projectId)!.name,
       projectId: app.projectId,
       deploymentId: app.depId,
       level: "error",
@@ -3064,6 +3065,7 @@ describe("application failure log monitoring", () => {
     expect(h.notifyApplicationFailure).toHaveBeenCalledTimes(1);
     expect(h.notifyApplicationFailure).toHaveBeenCalledWith({
       organizationId: "org1",
+      projectName: h.projects.find((p) => p.id === stack.projectId)!.name,
       projectId: stack.projectId,
       deploymentId: h.projects.find((p) => p.id === stack.projectId)!.activeDeploymentId,
       level: "warn",

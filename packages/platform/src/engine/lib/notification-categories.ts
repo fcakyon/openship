@@ -65,6 +65,10 @@ export interface NotificationCategory {
   defaultChannelKinds?: string[];
 }
 
+export function applicationFailureSubscription(projectId: string): string {
+  return "application.failure:" + projectId;
+}
+
 export const CATEGORIES: readonly NotificationCategory[] = [
   { id: "assistant.automation", group: "assistant", label: "Assistant automations", description: "Investigation results, action approvals, and verified recovery from your enabled assistant automations.", defaultEnabled: false },
   {
