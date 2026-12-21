@@ -104,7 +104,10 @@ async function dispatch(input: NotificationEmitInput, prepared?: PendingDelivery
     if (channel?.enabled && channel.verified) await enqueue(channel.userId, channel);
   });
   if (input.destinations && !input.destinations.includeSubscriptions) return;
-  const subs = await read(source.notificationSubscription.listEnabledForDispatch(org, category), []);
+  const keys = category === "application.failure" && input.resourceType === "project" && input.resourceId
+    ? [category, category + ":" + input.resourceId]
+    : category;
+  const subs = await read(source.notificationSubscription.listEnabledForDispatch(org, keys), []);
   for (const sub of subs) await tolerate(async () => {
     const channel = await source.notificationChannel.findById(sub.channelId);
     if (channel?.enabled && channel.verified) await enqueue(sub.userId, channel);

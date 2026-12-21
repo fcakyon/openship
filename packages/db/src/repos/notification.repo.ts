@@ -231,7 +231,7 @@ export function createNotificationSubscriptionRepo(db: Database) {
      */
     async listEnabledForDispatch(
       organizationId: string,
-      category: string,
+      category: string | string[],
     ): Promise<NotificationSubscription[]> {
       return db
         .select()
@@ -239,7 +239,7 @@ export function createNotificationSubscriptionRepo(db: Database) {
         .where(
           and(
             eq(notificationSubscription.organizationId, organizationId),
-            eq(notificationSubscription.category, category),
+            Array.isArray(category) ? inArray(notificationSubscription.category, category) : eq(notificationSubscription.category, category),
             eq(notificationSubscription.enabled, true),
           ),
         );

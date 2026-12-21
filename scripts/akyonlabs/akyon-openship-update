@@ -2,65 +2,147 @@
 set -Eeuo pipefail
 umask 077
 export PATH="/root/.openship/bin:/root/.openship/runtime/current/bin:$PATH"
-state=/root/.openship/akyonlabs
-compose=/root/.openship/compose
+die() {
+  echo "$1" >&2
+  exit "${2:-1}"
+}
+mode=full
+if [[ "$#" -eq 1 && "$1" == --api-only ]]; then
+  mode=api-only
+elif [[ "$#" -eq 1 && ("$1" == -h || "$1" == --help) ]]; then
+  die 'Usage: akyon-openship-update [--api-only]' 0
+elif [[ "$#" -ne 0 ]]; then
+  die 'Usage: akyon-openship-update [--api-only]' 2
+fi
+state=/root/.openship/akyonlabs compose=/root/.openship/compose
+api_patch="$state/application-alerts.patch" override="$state/dashboard.yml"
 mkdir -p "$state"
 exec 9>"$state/update.lock"
-flock -n 9 || { echo 'Another update is running.' >&2; exit 1; }
-latest_version() {
-  openship --json update --check | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).latest'
+flock -n 9 || die 'Another update is running.'
+latest_version() { openship --json update --check | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).latest'; }
+installed_version() { grep -E '^OPENSHIP_VERSION=' "$compose/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r'; }
+dc() {
+  local f=$1 args=(-f docker-compose.yml)
+  shift
+  if [[ -f "$compose/docker-compose.override.yml" ]]; then args+=(-f docker-compose.override.yml); fi
+  if [[ -n "$f" ]]; then args+=(-f "$f"); fi
+  (cd "$compose" && docker compose "${args[@]}" "$@")
 }
-version=$(latest_version)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-work=$(mktemp -d "$state/build.XXXXXX")
-probe="akyon-brand-check-$$"
+write_override() {
+  {
+    printf 'services:\n'
+    if [[ -n "$3" ]]; then printf '  api:\n    image: %s\n    pull_policy: never\n' "$3"; fi
+    if [[ -n "$2" ]]; then printf '  dashboard:\n    image: %s\n    pull_policy: never\n' "$2"; fi
+  } >"$1"
+}
+extract_and_patch() {
+  mkdir "$1"
+  # Keep extracted and patched files readable inside built images.
+  (umask 022 && tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$1" && cd "$1" && GIT_CEILING_DIRECTORIES="$work" git apply "$2")
+}
+reconcile() { dc "$1" up -d --wait --wait-timeout 180 --no-deps api && dc "$1" up -d --wait --wait-timeout 180 --no-deps dashboard && dc "$1" up -d --no-deps edge; }
+wait_live() {
+  docker exec openship-api-1 node -e 'process.exit(process.env.OPENSHIP_ALLOW_HOST_BIND_MOUNTS === "true" ? 0 : 1)' || return 1
+  for attempt in {1..30}; do
+    if [[ "$(curl --max-time 15 -fsS https://app.akyonlabs.com/login)" == *'<title>Akyon Labs</title>'* ]] &&
+      curl --max-time 15 -fsS https://app.akyonlabs.com/api/proxy/api/health | node -e 'process.exit(JSON.parse(require("fs").readFileSync(0,"utf8")).status === "ok" ? 0 : 1)' &&
+      curl --max-time 15 -fsS -o /dev/null https://app.akyonlabs.com/.well-known/oauth-protected-resource/api/mcp; then return 0; fi
+    [[ "$attempt" != 30 ]] || return 1
+    sleep 2
+  done
+}
+restore_api() {
+  echo "Restoring previous images. Backup: $backup" >&2
+  if [[ "$prev_api" == "$api_image" ]]; then docker tag "$prev_api_id" "$prev_api"; fi
+  if [[ "$mode" == full && "$prev_dash" == "$dash_image" ]]; then docker tag "$prev_dash_id" "$prev_dash"; fi
+  if [[ -f "$backup/dashboard.yml" ]]; then cp "$backup/dashboard.yml" "$override"; else rm -f "$override"; fi
+  cmp -s "$backup/.env" "$compose/.env" || cp "$backup/.env" "$compose/.env"
+  dc "$backup/rollback.yml" up -d --wait --wait-timeout 180 --no-deps api
+}
+[[ -f "$compose/docker-compose.yml" ]] || die "Missing Compose file: $compose/docker-compose.yml"
+dash_image="" api_image="" has_api_patch=0 prev_version=$(installed_version || true)
+if [[ "$mode" == api-only ]]; then
+  [[ -f "$api_patch" && -s "$api_patch" ]] || die "Missing or empty API patch: $api_patch"
+  has_api_patch=1 version="$prev_version"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid or missing OPENSHIP_VERSION in $compose/.env"
+  [[ "$(docker exec openship-api-1 node -pe 'JSON.parse(require("fs").readFileSync("/app/apps/api/package.json","utf8")).version')" == "$version" ]] || die "Running API does not match OPENSHIP_VERSION=$version"
+  if [[ -f "$override" ]]; then dash_image=$(docker compose -f "$override" config --format json | node -pe '(d => d && !d.image ? process.exit(1) : d?.image ?? "")(JSON.parse(require("fs").readFileSync(0,"utf8")).services?.dashboard)'); fi
+else
+  [[ -f "$state/branding.patch" && -s "$state/branding.patch" ]] || die "Missing or empty branding patch: $state/branding.patch"
+  if [[ -e "$api_patch" ]]; then
+    [[ -f "$api_patch" && -s "$api_patch" ]] || die "Missing or empty API patch: $api_patch"
+    has_api_patch=1
+  fi
+  version=$(latest_version)
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+fi
+prev_api=$(docker inspect openship-api-1 --format '{{.Config.Image}}')
+prev_dash=$(docker inspect openship-dashboard-1 --format '{{.Config.Image}}')
+prev_dash_id=$(docker inspect openship-dashboard-1 --format '{{.Image}}')
+prev_api_id=$(docker inspect openship-api-1 --format '{{.Image}}')
+work=$(mktemp -d "$state/build.XXXXXX") probe="akyon-brand-check-$$"
 trap 'docker rm -f "$probe" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
-printf 'Preparing Akyon Labs / OpenShip %s\n' "$version"
+printf 'Preparing Akyon Labs / OpenShip %s (%s)\n' "$version" "$mode"
 curl -fLsS --retry 3 "https://api.github.com/repos/oblien/openship/tarball/v$version" -o "$work/source.tar.gz"
-mkdir "$work/source"
-tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
-cd "$work/source"
-git apply "$state/branding.patch"
-image="akyonlabs/openship-dashboard:$version-$(sha256sum < "$state/branding.patch" | cut -c1-12)"
-docker build --pull -f apps/dashboard/Dockerfile -t "$image" .
-# Check the built dashboard before changing the running stack.
-docker run -d --name "$probe" --network openship_default -e HOSTNAME=0.0.0.0 -e PORT=3001 -e INTERNAL_API_URL=http://api:4000 "$image" >/dev/null
-for attempt in {1..30}; do
-  if docker exec "$probe" node -e 'fetch("http://localhost:3001/login",{signal:AbortSignal.timeout(10000)}).then(async r=>{if(!r.ok || !(await r.text()).includes("<title>Akyon Labs</title>"))process.exit(1)}).catch(()=>process.exit(1))'; then break; fi
-  [[ "$attempt" != 30 ]] || exit 1
-  sleep 2
-done
-docker rm -f "$probe" >/dev/null
+if [[ "$mode" == full ]]; then
+  extract_and_patch "$work/dashboard-source" "$state/branding.patch"
+  dash_image="akyonlabs/openship-dashboard:$version-$(sha256sum <"$state/branding.patch" | cut -c1-12)"
+  (cd "$work/dashboard-source" && DOCKER_BUILDKIT=1 docker build --pull -f apps/dashboard/Dockerfile -t "$dash_image" .)
+  docker run -d --name "$probe" --network openship_default -e HOSTNAME=0.0.0.0 -e PORT=3001 -e INTERNAL_API_URL=http://api:4000 "$dash_image" >/dev/null
+  for attempt in {1..30}; do
+    if docker exec "$probe" node -e 'fetch("http://localhost:3001/login",{signal:AbortSignal.timeout(10000)}).then(async r=>{if(!r.ok || !(await r.text()).includes("<title>Akyon Labs</title>"))process.exit(1)}).catch(()=>process.exit(1))'; then break; fi
+    [[ "$attempt" != 30 ]] || exit 1
+    sleep 2
+  done
+  docker rm -f "$probe" >/dev/null
+fi
+if [[ "$has_api_patch" -eq 1 ]]; then
+  api_image="akyonlabs/openship-api:$version-$(sha256sum <"$api_patch" | cut -c1-12)"
+  extract_and_patch "$work/api-source" "$api_patch"
+  (cd "$work/api-source" && DOCKER_BUILDKIT=1 docker build --pull -f apps/api/Dockerfile -t "$api_image" .)
+  docker run --rm --network none --entrypoint node -e EXPECTED_VERSION="$version" "$api_image" --import tsx --input-type=module -e '
+    const [{ default: assert }, { spawnSync }, { existsSync, readFileSync }, bk, ed, ml] = await Promise.all(["node:assert/strict", "node:child_process", "node:fs", "/app/packages/platform/src/engine/lib/buildkit-image.ts", "/app/packages/platform/src/engine/lib/edge-image.ts", "/app/packages/platform/src/engine/lib/mail-image.ts"].map(m => import(m)))
+    const v = JSON.parse(readFileSync("/app/apps/api/package.json", "utf8")).version
+    assert.ok(v === process.env.EXPECTED_VERSION && existsSync("/app/apps/api/dist/index.js") && existsSync("/app/packages/db/drizzle/meta/_journal.json") && spawnSync(process.execPath, ["--check", "/app/apps/api/dist/index.js"], { stdio: "inherit" }).status === 0 && !bk.buildKitBuildSpec() && !ed.edgeBuildSpec() && !ml.mailBuildSpec() && bk.pinnedBuildKitImage() === `ghcr.io/oblien/openship-buildkit:${v}`)
+  '
+fi
+write_override "$work/dashboard.yml" "$dash_image" "$api_image"
+if [[ "$mode" == api-only ]]; then dc "$work/dashboard.yml" config >/dev/null; fi
 backup="$state/backups/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$backup"
 cp "$compose/.env" "$compose/docker-compose.yml" "$backup/"
-if [[ -f "$state/dashboard.yml" ]]; then cp "$state/dashboard.yml" "$backup/"; fi
-docker inspect openship-edge --format '{{.Config.Image}}' > "$backup/edge-image"
-docker inspect openship-api-1 --format '{{.Config.Image}}' > "$backup/api-image"
-docker inspect openship-dashboard-1 --format '{{.Config.Image}}' > "$backup/dashboard-image"
-# A database backup accompanies every upgrade; image rollback alone cannot undo migrations.
-docker exec openship-postgres-1 sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > "$backup/database.sql.gz"
-# Already-current updates succeed without reconciling, so always reconcile dashboard and edge below.
-[[ "$(latest_version)" == "$version" ]] || { echo "Release changed during build; rerun this command. Backup: $backup" >&2; exit 1; }
-grep -qx 'OPENSHIP_ALLOW_HOST_BIND_MOUNTS=true' "$compose/.env" || echo 'OPENSHIP_ALLOW_HOST_BIND_MOUNTS=true' >> "$compose/.env"
+if [[ -f "$override" ]]; then cp "$override" "$backup/dashboard.yml"; fi
+docker inspect openship-edge --format '{{.Config.Image}}' >"$backup/edge-image"
+printf '%s\n' "$prev_dash" >"$backup/dashboard-image"
+printf '%s\n' "$prev_api" >"$backup/api-image" && printf '%s\n' "$prev_api_id" >"$backup/api-image-id"
+write_override "$backup/rollback.yml" "" "$prev_api"
+# A database backup accompanies every rollout because image rollback alone cannot undo migrations.
+docker exec openship-postgres-1 sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip >"$backup/database.sql.gz"
+grep -Fxq 'OPENSHIP_ALLOW_HOST_BIND_MOUNTS=true' "$compose/.env" || echo 'OPENSHIP_ALLOW_HOST_BIND_MOUNTS=true' >>"$compose/.env"
+if [[ "$mode" == api-only ]]; then
+  [[ "$(installed_version)" == "$version" ]] || die "OPENSHIP_VERSION changed during build. Backup: $backup"
+  mv -f "$work/dashboard.yml" "$override"
+  if dc "$override" up -d --wait --wait-timeout 180 --no-deps api && wait_live; then printf 'Akyon Labs API %s is live. Backup: %s\n' "$api_image" "$backup" && exit 0; fi
+  restore_api
+  wait_live || die "Rollback health check failed. Backup: $backup"
+  die "API rollout failed and previous API image was restored. Backup: $backup"
+fi
+# Already-current updates succeed without reconciling, so always reconcile api, dashboard, and edge below.
+[[ "$(latest_version)" == "$version" ]] || die "Release changed during build. Rerun this command. Backup: $backup"
 openship update
-grep -qx "OPENSHIP_VERSION=$version" "$compose/.env" || { echo "The Compose stack is not on $version. Run openship up, then rerun this command. Backup: $backup" >&2; exit 1; }
-cat > "$state/dashboard.yml" <<EOF
-services:
-  dashboard:
-    image: $image
-    pull_policy: never
-EOF
-cd "$compose"
-dc=(docker compose -f docker-compose.yml -f "$state/dashboard.yml")
-"${dc[@]}" up -d --wait --no-deps dashboard
-"${dc[@]}" up -d --no-deps edge
-for attempt in {1..30}; do
-  if [[ "$(curl --max-time 15 -fsS https://app.akyonlabs.com/login)" == *'<title>Akyon Labs</title>'* ]]; then
-    printf 'Akyon Labs %s is live. Backup: %s\n' "$version" "$backup"
-    exit 0
+grep -Fxq "OPENSHIP_VERSION=$version" "$compose/.env" || die "The Compose stack is not on $version. Run openship up, then rerun this command. Backup: $backup"
+dc "$work/dashboard.yml" config >/dev/null
+mv -f "$work/dashboard.yml" "$override"
+if reconcile "$override" && wait_live; then printf 'Akyon Labs %s is live. Backup: %s\n' "$version" "$backup" && exit 0; fi
+if [[ -n "$api_image" ]]; then
+  if [[ "$prev_version" == "$version" ]]; then
+    restore_api
+    rb=""
+    if [[ -f "$override" ]]; then rb="$override"; fi
+    dc "$rb" up -d --wait --wait-timeout 180 --no-deps dashboard && dc "$rb" up -d --no-deps edge
+  else
+    write_override "$work/dashboard-only.yml" "$dash_image" "" && mv -f "$work/dashboard-only.yml" "$override" && reconcile "$override"
   fi
-  sleep 2
-done
-echo "API or dashboard health check failed. Backup: $backup" >&2
-exit 1
+  wait_live || die "Rollback health check failed. Backup: $backup"
+fi
+die "API or dashboard health check failed. Backup: $backup"

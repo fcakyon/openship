@@ -100,6 +100,14 @@ export const CATEGORIES: readonly NotificationCategory[] = [
     defaultEnabled: false,
   },
 
+  {
+    id: "application.failure",
+    group: "app_health",
+    label: "Application failures",
+    description: "A production app reported an error or three matching warnings in five minutes. Includes the operation and failure code.",
+    defaultEnabled: false,
+  },
+
   // Fed by the `services:health-watch` job, which polls every server's Docker
   // daemon once a minute. All on by default: a container that is down is the one
   // thing nobody wants to find out about from a user. Each of these fires at most
@@ -321,6 +329,7 @@ const EVENT_TYPE_TO_CATEGORY: Record<string, string> = {
   "build.fatal_error": "deploy.failed",
 
   // Service health
+  "application.failure": "application.failure",
   "service.down": "service.down",
   "service.crash_loop": "service.crash_loop",
   "service.unhealthy": "service.unhealthy",
