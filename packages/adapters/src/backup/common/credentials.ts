@@ -10,7 +10,7 @@
  * Values without the prefix are returned verbatim.
  */
 
-import { createDecipheriv, createHash } from "node:crypto";
+import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
 
 const PREFIX = "enc1:" as const;
 const ALGORITHM = "aes-256-gcm" as const;
@@ -30,14 +30,23 @@ export function setBackupCredentialSecret(secret: string | undefined): void {
   injectedSecret = secret || undefined;
 }
 
-function deriveKey(): Buffer {
+function instanceSecret(): string {
   const secret = injectedSecret ?? process.env.BETTER_AUTH_SECRET;
   if (!secret) {
     throw new Error(
       "BETTER_AUTH_SECRET is not set — cannot decrypt backup destination credentials.",
     );
   }
-  return createHash("sha256").update(secret).digest();
+  return secret;
+}
+
+function deriveKey(): Buffer {
+  return createHash("sha256").update(instanceSecret()).digest();
+}
+
+/** Separate from the credential key, so a leaked backup key cannot open stored credentials. */
+export function backupEncryptionKey(): Buffer {
+  return Buffer.from(hkdfSync("sha256", instanceSecret(), "", "openship-backup", 32));
 }
 
 export function decryptCredential(stored: string | null | undefined): string | undefined {
