@@ -19,6 +19,16 @@ printf 'Preparing Akyon Labs / OpenShip %s\n' "$version"
 curl -fLsS --retry 3 "https://api.github.com/repos/oblien/openship/tarball/v$version" -o "$work/source.tar.gz"
 # Keep extracted and patched files readable inside the built image.
 (umask 022 && mkdir "$work/source" && tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source" && cd "$work/source" && git apply "$state/branding.patch")
+# api.patch holds fixes waiting for an upstream release and stops applying once the release has them.
+api_image=
+if [[ -f "$state/api.patch" ]] && ! git -C "$work/source" apply -R --check "$state/api.patch" 2>/dev/null; then
+  api_image="akyonlabs/openship-api:$version-$(sha256sum <"$state/api.patch" | cut -c1-12)"
+  install -D "$state/api.patch" "$work/api/api.patch"
+  docker build --pull -f - -t "$api_image" "$work/api" <<EOF || die 'api.patch does not fit this release. Refresh it, or delete it if the release has the fix.'
+FROM ghcr.io/oblien/openship-api:$version
+RUN --mount=type=bind,source=api.patch,target=/tmp/api.patch cd /app && git apply /tmp/api.patch
+EOF
+fi
 image="akyonlabs/openship-dashboard:$version-$(sha256sum <"$state/branding.patch" | cut -c1-12)"
 docker build --pull -f "$work/source/apps/dashboard/Dockerfile" -t "$image" "$work/source"
 # Check the built dashboard before changing the running stack.
@@ -42,6 +52,7 @@ grep -Fxq 'OPENSHIP_ALLOW_HOST_BIND_MOUNTS=true' "$compose/.env" || echo 'OPENSH
 [[ "$(latest_version)" == "$version" ]] || die "Release changed during build. Rerun this command. Backup: $backup"
 # The CLI layers this file into every Compose run, so its own health gate covers the branded dashboard.
 printf 'services:\n  dashboard:\n    image: %s\n    pull_policy: never\n' "$image" >"$override"
+if [[ -n "$api_image" ]]; then printf '  api:\n    image: %s\n    pull_policy: never\n' "$api_image" >>"$override"; fi
 if ! openship update || ! grep -Fxq "OPENSHIP_VERSION=$version" "$compose/.env"; then
   # The CLI restores its own files and containers, but never this one.
   if [[ -f "$backup/docker-compose.override.yml" ]]; then cp "$backup/docker-compose.override.yml" "$override"; else rm -f "$override"; fi
