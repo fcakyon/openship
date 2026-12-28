@@ -18,7 +18,6 @@ const h = vi.hoisted(() => ({
   deniedUsers: new Set<string>(),
   seededUsers: [] as string[],
   durable: [] as Array<{ key: string; userId: string; organizationId: string; channelId: string; payload?: Record<string, unknown> }>,
-  recentFailures: [] as Array<{ createdAt: Date; payload: unknown }>,
   created: [] as Array<{ userId: string; channelId: string; channelKind: string; category: string }>,
   scoped: new Map<string, Array<{ id: string; userId: string; channelId: string }>>(),
   enabledSubs: [] as Array<{ id: string; userId: string; channelId: string }>,
@@ -61,7 +60,6 @@ vi.mock("@repo/db", () => ({
     },
     notificationDelivery: {
       createOnce: async (key: string, data: { userId: string; organizationId: string; channelId: string; payload?: Record<string, unknown> }) => { h.durable.push({ key, ...data }); },
-      listRecentApplicationFailureDeliveries: async () => h.recentFailures,
       create: async (row: { userId: string; channelId: string; channelKind: string; category: string }) => {
         h.created.push({ userId: row.userId, channelId: row.channelId, channelKind: row.channelKind, category: row.category });
         return row;
@@ -99,10 +97,17 @@ beforeEach(() => {
   h.members = [];
   h.verifiedByKinds = [];
   h.jobTriggers = [];
-  h.recentFailures = [];
 });
 
-import { applicationFailureCheck, loadRecentApplicationFailureState, notifyApplicationFailure } from "@repo/platform/engine/modules/notifications/application-failure";
+import { db } from "@repo/db";
+import { applicationFailureCheck, prepareApplicationFailure } from "@repo/platform/engine/modules/notifications/application-failure";
+
+async function notifyApplicationFailure(input: Parameters<typeof prepareApplicationFailure>[0]) {
+  const save = await prepareApplicationFailure(input);
+  if (!save.count) return false;
+  await db.transaction(save);
+  return true;
+}
 
 describe("notification dispatcher", () => {
   it("keeps application failure monitoring off until a subscription or workspace default enables it", async () => {
@@ -115,7 +120,7 @@ describe("notification dispatcher", () => {
     h.channelsById.hook = ch("hook", "owner", "webhook", { verified: false });
     expect(await applicationFailureCheck(["p1"])("org", "p1")).toBe(false);
     const event = { organizationId: "org", projectId: "p1", deploymentId: "d",
-      level: "error" as const, journey: "answer", code: "stream_failed", count: 1, latestEventAtMs: Date.now() };
+      level: "error" as const, journey: "answer", code: "stream_failed", count: 1, latestEventAtMs: Date.now(), scannedAtMs: Date.now() };
     expect(await notifyApplicationFailure(event)).toBe(false);
     h.channelsById.hook.verified = true;
     expect(await notifyApplicationFailure(event)).toBe(true);
@@ -128,14 +133,14 @@ describe("notification dispatcher", () => {
     h.channelsById.hook = ch("hook", "owner", "webhook");
     h.scoped.set("application.failure:p1", [{ id: "s", userId: "owner", channelId: "hook" }]);
     const failure = { organizationId: "org", deploymentId: "d", level: "error" as const,
-      journey: "ask", code: "stream_failed", count: 1, latestEventAtMs: Date.now() };
+      journey: "ask", code: "stream_failed", count: 1, latestEventAtMs: Date.now(), scannedAtMs: Date.now() };
     await notifyApplicationFailure({ ...failure, projectId: "p1" });
     await notifyApplicationFailure({ ...failure, projectId: "p2" });
     expect(h.durable.map(row => row.channelId)).toEqual(["hook", "mail"]);
   });
   it("delivers application failures only to subscribed projects and rechecks access", async () => {
     const failure = { organizationId: "org", projectId: "p1", deploymentId: "d1",
-      level: "error" as const, journey: "answer", code: "stream_failed", count: 1, latestEventAtMs: Date.now() };
+      level: "error" as const, journey: "answer", code: "stream_failed", count: 1, latestEventAtMs: Date.now(), scannedAtMs: Date.now() };
     h.channelsById.hook = ch("hook", "owner", "webhook");
     h.scoped.set("application.failure:p1", [{ id: "s", userId: "owner", channelId: "hook" }]);
     const applicationFailureEnabled = applicationFailureCheck(["p1", "p2"]);
@@ -152,7 +157,7 @@ describe("notification dispatcher", () => {
     expect(h.durable[0].payload?.additionalFailures).toBeUndefined();
   });
 
-  it("canonicalizes idempotencyKey across deployments and swapped batch order, truncates >3 extras, and unpacks history", async () => {
+  it("canonicalizes idempotencyKey across deployments and swapped batch order, and truncates the message after three extras", async () => {
     h.channelsById.hook = ch("hook", "owner", "webhook");
     h.scoped.set("application.failure:p1", [{ id: "s", userId: "owner", channelId: "hook" }]);
     const now = Date.now();
@@ -160,6 +165,7 @@ describe("notification dispatcher", () => {
       organizationId: "org",
       projectId: "p1",
       deploymentId: "d1",
+      scannedAtMs: now,
       level: "error",
       journey: "answer",
       code: "stream_failed",
@@ -176,6 +182,7 @@ describe("notification dispatcher", () => {
       organizationId: "org",
       projectId: "p1",
       deploymentId: "d2",
+      scannedAtMs: now + 1_000,
       level: "warn",
       journey: "import",
       code: "retry_a",
@@ -194,23 +201,8 @@ describe("notification dispatcher", () => {
       "(+4 more in same scan: import retry_a (3), import retry_b (3), import retry_c (3), ...)",
     );
 
-    const createdAt = new Date(now);
-    h.recentFailures = [
-      { createdAt, payload: h.durable[0].payload },
-      { createdAt, payload: null },
-      { createdAt, payload: { resourceId: "p1", level: "info", journey: "bad", code: "bad" } },
-      { createdAt: new Date("invalid"), payload: h.durable[0].payload },
-      { createdAt, payload: { resourceId: "p1", level: "error", journey: "ok", code: "e1", additionalFailures: [{ level: "bad" }] } },
-    ];
-    const unpacked = await loadRecentApplicationFailureState("org", now - 60_000);
-    expect(unpacked.map((r) => `${r.projectId}:${r.level}:${r.journey}:${r.code}`)).toEqual([
-      "p1:error:answer:stream_failed",
-      "p1:warn:import:retry_a",
-      "p1:warn:import:retry_b",
-      "p1:warn:import:retry_c",
-      "p1:warn:import:retry_d",
-      "p1:error:ok:e1",
-    ]);
+    expect(h.durable[0].payload?.additionalFailures).toHaveLength(4);
+    expect(h.durable[0].payload?.scannedAtMs).toBe(now);
   });
 
   it("keeps incidents distinct and allows a reminder on the next UTC day", () => {

@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, truncate } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BACKUP_CHUNK_BYTES, incrementalBackupStorage } from "@repo/core";
+import { BACKUP_CHUNK_BYTES, backupArtifactObjects, incrementalBackupStorage } from "@repo/core";
 import {
   artifactKey,
   openBackupArtifact,
@@ -31,10 +31,10 @@ afterEach(async () => {
 });
 
 const parts = { projectSlug: "app", serviceName: "data", runId: "run-1", encrypted: true };
-const store = () =>
+const store = (organizationId = "test") =>
   resolveDestination({
     id: "test",
-    organizationId: "test",
+    organizationId,
     name: "Test",
     kind: "local",
     endpoint: root,
@@ -42,7 +42,7 @@ const store = () =>
 const secretText = "private meeting notes ".repeat(5000);
 
 describe("encrypted backups", () => {
-  it("stores ciphertext that the documented openssl recovery opens", async () => {
+  it("stores ciphertext that the offline recovery script opens", async () => {
     const key = artifactKey(parts, "data.tar");
     const destination = store();
     const body = Buffer.from(secretText);
@@ -60,12 +60,71 @@ describe("encrypted backups", () => {
 
     const file = join(root, key);
     expect((await readFile(file)).includes("private meeting")).toBe(false);
-    const docs = await readFile(join(__dirname, "../../../docs/backups.md"), "utf8");
-    const recipe = docs.match(/```sh\n(key=\$\(node[\s\S]*?)```/)![1];
-    execFileSync("sh", ["-euc", recipe], {
-      env: { ...process.env, file, BETTER_AUTH_SECRET: SECRET },
-    });
-    expect(await readFile(file.replace(/\.openship-enc$/, ""))).toEqual(body);
+    const output = join(root, "restored");
+    execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(__dirname, "../scripts/decrypt-backup.ts"),
+        "test",
+        key,
+        file,
+        output,
+      ],
+      { env: { ...process.env, BETTER_AUTH_SECRET: SECRET } },
+    );
+    expect(await readFile(output)).toEqual(body);
+  });
+
+  it("opens a RAW AES256_GCM_HKDF_1MB fixture from Google Tink 1.16.1", async () => {
+    const key = artifactKey(parts, "data.tar");
+    const bytes = Buffer.from(
+      "KETqlvLbWd8xX+brJ+VP3oAmRhdfsXoel+5i3gQhZA2sK6zfmruc3ERh/s3N8pbfEiTmk3gaEwp7cmdZxsz8+wHOc9zzyjcv8rQr",
+      "base64",
+    );
+    const { openEncryptedBackup } = await import("../src/backup/common/encryption");
+    const stream = Readable.from(Array.from(bytes, (b) => Buffer.from([b])));
+    expect((await buffer(await openEncryptedBackup(stream, "test", key))).toString()).toBe(
+      "Tink streaming test",
+    );
+  });
+
+  it.each([0, 1, 1048520, 1048521, 2097080, 2097081])(
+    "round trips %i bytes across segment boundaries",
+    async (size) => {
+      const key = artifactKey(parts, "data.tar");
+      const body = randomBytes(size);
+      const destination = store();
+      const written = await destination.put(key, Readable.from([body]), { size });
+      // Restore and transfer counters use payload bytes. Storage usage counts bytes on disk.
+      expect(backupArtifactObjects({ key, sizeBytes: size }).get(key)).toBe(
+        (await stat(join(root, key))).size,
+      );
+      expect(written.bytesWritten).toBe(size);
+      expect((await destination.head(key))?.sizeBytes).toBe(size);
+      expect((await buffer(await destination.get(key))).equals(body)).toBe(true);
+    },
+  );
+
+  it("authenticates the workspace, object name, payload and final segment", async () => {
+    const key = artifactKey(parts, "data.tar");
+    const other = artifactKey(parts, "other.tar");
+    const destination = store();
+    await destination.put(key, Readable.from([randomBytes(1100000)]), {});
+    const file = join(root, key);
+    const original = await readFile(file);
+    await expect(store("foreign").get(key)).rejects.toThrow("object identity");
+    await writeFile(join(root, other), original);
+    await expect(destination.get(other)).rejects.toThrow("object identity");
+    await truncate(file, 1048576);
+    await expect(destination.get(key)).rejects.toThrow("damaged");
+    original[original.length - 1] ^= 1;
+    await writeFile(file, original);
+    await expect(buffer(await destination.get(key))).rejects.toThrow("damaged");
+    original[45] ^= 1;
+    await writeFile(file, original);
+    await expect(destination.get(key)).rejects.toThrow("damaged");
   });
 
   it("never reuses readable blocks after encryption is turned on", async () => {
@@ -82,6 +141,11 @@ describe("encrypted backups", () => {
     const plain = await capture("run-1", false, []);
     const first = await capture("run-2", true, [plain]);
     const second = await capture("run-3", true, [first]);
+    for (const run of [plain, first, second]) {
+      for (const [key, bytes] of backupArtifactObjects(run)) {
+        expect(bytes).toBe((await stat(join(root, key))).size);
+      }
+    }
     const keys = (run: RecordedBackupArtifact) =>
       incrementalBackupStorage(run)!.chunks.map((chunk) => chunk.key);
     expect(
@@ -109,7 +173,7 @@ describe("encrypted backups", () => {
     const put = vi.fn(async (_key: string, body: Readable, _opts: PutOpts) => ({
       bytesWritten: (await buffer(body)).length,
     }));
-    const destination = withEncryption({ put } as unknown as BackupDestination);
+    const destination = withEncryption({ put } as unknown as BackupDestination, "test");
     await destination.put(artifactKey(parts, "data.tar"), Readable.from([secretText]), {
       contentType: "application/octet-stream",
       metadata: { path: "/srv/customers" },

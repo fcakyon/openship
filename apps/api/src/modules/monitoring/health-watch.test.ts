@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { ContainerStabilitySample } from "@repo/adapters";
-import type { ServiceIncident } from "@repo/db";
+import type { ApplicationFailureReminder, ServiceIncident } from "@repo/db";
 
 /**
  * The health watch's contract is a NOISE contract, and it is not expressible in
@@ -112,6 +112,7 @@ const h = vi.hoisted(() => {
     disconnected: false,
     disconnectOnList: false,
     logLines: ["panic: dial tcp 127.0.0.1:5432: connect: connection refused"],
+    reminders: new Map<string, ApplicationFailureReminder[]>(),
     applicationFailureProjects: new Set<string>(),
     applicationFailureEnabledThrows: new Set<string>(),
     notifyApplicationFailureThrows: new Set<string>(),
@@ -144,6 +145,13 @@ vi.mock("@repo/db", () => {
   const find = (id: string) => h.incidents.find((r) => r.id === id);
 
   return {
+    withAdvisoryLock: (_key: string, run: () => Promise<void>) => run(),
+    db: { transaction: (save: (tx: object) => Promise<void>) => save({}) },
+    createNotificationDeliveryRepo: () => ({
+      saveFailureReminders: async (rows: ApplicationFailureReminder[]) => {
+        h.reminders.set(rows[0]!.projectId, rows);
+      },
+    }),
     tryAcquireAdvisoryLock: vi.fn(async () => h.runtimeBusy ? null : { release: async () => {} }),
     incidentSeverity: (kind: string) => SEVERITY[kind] ?? 0,
     repos: {
@@ -210,6 +218,12 @@ vi.mock("@repo/db", () => {
       },
       auditEvent: {
         create: vi.fn(async () => ({ id: `audit-${h.incidents.length}` })),
+      },
+      notificationDelivery: {
+        listFailureReminders: async (_org: string, projectId: string) => h.reminders.get(projectId) ?? [],
+        deleteRetiredFailureReminders: async (ids: string[]) => {
+          for (const id of ids) h.reminders.delete(id);
+        },
       },
       serviceIncident: {
         listOpenForActiveProjects: vi.fn(async (scopes: Array<{ id: string; organizationId: string; activeDeploymentId: string }>) =>
@@ -315,8 +329,10 @@ vi.mock("@repo/platform/engine/modules/notifications/application-failure", async
     typeof import("@repo/platform/engine/modules/notifications/application-failure")
   >()),
   applicationFailureCheck: () => h.applicationFailureEnabled,
-  loadRecentApplicationFailureState: async () => [],
-  notifyApplicationFailure: h.notifyApplicationFailure,
+  prepareApplicationFailure: async (input: { projectId: string }) => {
+    await h.notifyApplicationFailure(input);
+    return Object.assign(async () => {}, { count: 1 });
+  },
 }));
 vi.mock("@repo/platform/engine/lib/desktop-network", () => ({
   desktopNetworkDisconnected: () => h.platformTarget === "desktop" && h.disconnected,
@@ -686,6 +702,7 @@ beforeEach(() => {
   h.runtimeBusy = false;
   h.disconnected = false;
   h.disconnectOnList = false;
+  h.reminders.clear();
   h.applicationFailureProjects.clear();
   h.applicationFailureEnabledThrows.clear();
   h.notifyApplicationFailureThrows.clear();
@@ -2602,6 +2619,19 @@ describe("confirmation needs time, not just a second look", () => {
 // ─── An event-accelerated run reads one box ──────────────────────────────────
 
 describe("filtered run", () => {
+  it("offers route repair only running workloads in the watched group", async () => {
+    const a = seedApp({ serverId: "srvA" });
+    const stopped = seedApp({ serverId: "srvA" });
+    seedApp({ serverId: "srvB" });
+    setState(stopped.containerId, "exited", { exitCode: 1 });
+    const onRunningContainer = vi.fn();
+    const { runHealthWatch } = await import("@repo/platform/engine/modules/monitoring/health-watch");
+    await runHealthWatch({ onlyServerKeys: new Set([await groupKey("srvA")]), onRunningContainer });
+    expect(onRunningContainer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: a.projectId }), a.depId, a.containerId,
+    );
+  });
+
   it("observes only the named box and leaves the others exactly as they were", async () => {
     const a = seedApp({ serverId: "srvA" });
     const b = seedApp({ serverId: "srvB" });
@@ -2987,7 +3017,7 @@ describe("application failure log monitoring", () => {
       ...overrides,
     });
 
-  it("notifies once per quiet period for an opted-in production container and re-notifies after quiet elapses", async () => {
+  it("reminds an opted-in production container after the first backoff interval", async () => {
     const app = seedApp();
     h.applicationFailureProjects.add(app.projectId);
     const eventTime = new Date(Date.now()).toISOString();
@@ -2997,6 +3027,7 @@ describe("application failure log monitoring", () => {
     expect(first.errors).toBe(0);
     expect(h.notifyApplicationFailure).toHaveBeenCalledTimes(1);
     expect(h.notifyApplicationFailure).toHaveBeenCalledWith({
+      scannedAtMs: Date.now(),
       organizationId: "org1",
       projectName: h.projects.find((p) => p.id === app.projectId)!.name,
       projectId: app.projectId,
@@ -3068,6 +3099,7 @@ describe("application failure log monitoring", () => {
     );
     expect(h.notifyApplicationFailure).toHaveBeenCalledTimes(1);
     expect(h.notifyApplicationFailure).toHaveBeenCalledWith({
+      scannedAtMs: Date.now(),
       organizationId: "org1",
       projectName: h.projects.find((p) => p.id === stack.projectId)!.name,
       projectId: stack.projectId,

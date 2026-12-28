@@ -534,6 +534,12 @@ export const AUDIT_EVENTS: Record<string, AuditEventDef> = {
     label: "Mail server admin action",
     tone: "warning",
   },
+  "mail.marketing.paused": {
+    category: "servers",
+    action: "paused newsletter sending for",
+    label: "Newsletter sending paused",
+    tone: "warning",
+  },
   // Catalogued because the taxonomy scan is deliberately over-inclusive: it greps
   // the HTTP API and shared engine for `eventType:` literals, so a notification-only emit that never
   // writes an audit_event row is caught the same as an audit write. Without this the
@@ -796,6 +802,20 @@ export const AUDIT_EVENTS: Record<string, AuditEventDef> = {
     label: "Instance data imported",
     tone: "warning",
     description: "A database dump from another instance was loaded in.",
+  },
+  "instance.pairing_requested": {
+    category: "security",
+    action: "requested a device pairing code",
+    label: "Device pairing requested",
+    tone: "warning",
+    description: "OpenShip issued a code to pair a device with this instance.",
+  },
+  "instance.device_paired": {
+    category: "security",
+    action: "paired a device with this instance",
+    label: "Device paired",
+    tone: "warning",
+    description: "A device completed pairing and gained access to this instance.",
   },
   "instance.move_requested": {
     category: "security",

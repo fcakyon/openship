@@ -7,12 +7,12 @@ import {
   BACKUP_CHUNK_BYTES,
   MAX_BACKUP_CHUNKS,
   incrementalBackupStorage,
+  isEncryptedBackupObject,
   type BackupChunk,
   type IncrementalBackupStorage,
   type StoredBackupArtifact,
 } from "@repo/core";
-import type { Artifact, BackupDestination, HeadInfo } from "../types";
-import { ENCRYPTED_SUFFIX } from "./encryption";
+import type { Artifact, BackupDestination, BackupUploadSession, HeadInfo } from "../types";
 import { artifactKey, type KeyParts } from "./key-builder";
 
 const compress = promisify(gzip);
@@ -110,16 +110,18 @@ export function uploadIncrementalArtifact(
   uploadedKeys: string[],
   onBytes?: (bytes: number) => void,
 ): Promise<RecordedBackupArtifact> {
-  const upload = (put: BackupDestination["put"]) =>
-    uploadIncrementalBlocks(destination, put, baseKey, artifact, previous, uploadedKeys, onBytes);
-  return destination.withUploadSession
-    ? destination.withUploadSession(upload)
-    : upload(destination.put.bind(destination));
+  const upload = (session: BackupUploadSession) =>
+    uploadIncrementalBlocks(session, baseKey, artifact, previous, uploadedKeys, onBytes);
+  if (destination.withUploadSession) return destination.withUploadSession(upload);
+  return upload({
+    put: destination.put.bind(destination),
+    head: key => destination.head(key),
+    readBlock: async (key, size) => readBounded(await destination.get(key), size),
+  });
 }
 
 async function uploadIncrementalBlocks(
-  destination: BackupDestination,
-  put: BackupDestination["put"],
+  { put, head, readBlock }: BackupUploadSession,
   baseKey: KeyParts,
   artifact: Artifact,
   previous: StoredBackupArtifact[],
@@ -130,7 +132,7 @@ async function uploadIncrementalBlocks(
   for (const old of previous) {
     for (const chunk of incrementalBackupStorage(old)?.chunks ?? [])
       // Turning encryption on must not leave a new snapshot pointing at readable blocks.
-      if (chunk.key.endsWith(ENCRYPTED_SUFFIX) === !!baseKey.encrypted)
+      if (isEncryptedBackupObject(chunk.key) === !!baseKey.encrypted)
         reusable.set(chunk.contentSha256, chunk);
   }
   const verified = new Map<string, BackupChunk>();
@@ -147,10 +149,10 @@ async function uploadIncrementalBlocks(
     let chunk = verified.get(contentSha256);
     const old = reusable.get(contentSha256);
     if (!chunk && old && old.contentBytes === content.length) {
-      const head = await destination.head(old.key);
-      if (head?.sizeBytes === old.sizeBytes) {
+      const info = await head(old.key);
+      if (info?.sizeBytes === old.sizeBytes) {
         try {
-          const stored = await readBounded(await destination.get(old.key), old.sizeBytes);
+          const stored = await readBlock(old.key, old.sizeBytes);
           if (sha256(stored) === old.sha256) {
             const decoded = await decompress(stored, { maxOutputLength: content.length });
             if (decoded.equals(content)) chunk = old;
